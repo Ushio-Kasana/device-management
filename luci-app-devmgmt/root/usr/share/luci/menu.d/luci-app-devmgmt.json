@@ -1,0 +1,13 @@
+{
+	"admin/services/devmgmt": {
+		"title": "Device Management",
+		"order": 61,
+		"action": {
+			"type": "view",
+			"path": "devmgmt/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-devmgmt" ]
+		}
+	}
+}

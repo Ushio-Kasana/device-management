@@ -1,0 +1,17 @@
+{
+	"luci-app-devmgmt": {
+		"description": "Grant access to Device Management",
+		"read": {
+			"uci": [ "devmgmt" ],
+			"file": {
+				"/usr/libexec/devmgmt": [ "exec" ]
+			}
+		},
+		"write": {
+			"uci": [ "devmgmt" ],
+			"file": {
+				"/usr/libexec/devmgmt": [ "exec" ]
+			}
+		}
+	}
+}

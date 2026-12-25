@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# Re-apply Device Management rules and the DHCP option at boot.
+
+START=99
+
+start() {
+	[ -x /usr/libexec/devmgmt ] && /usr/libexec/devmgmt apply >/dev/null 2>&1
+}
+
+reload() {
+	start
+}
+
+boot() {
+	start
+}

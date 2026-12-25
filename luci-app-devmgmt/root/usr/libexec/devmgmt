@@ -1,0 +1,1453 @@
+#!/bin/sh
+# Device Management backend (v0.1, build 2026-12-26.8).
+# Called by the LuCI page: /usr/libexec/devmgmt <command> [args]
+# Output is JSON.
+
+set -u
+
+BUILD="2026-12-26.8"
+PKG="devmgmt"
+TMP="/tmp/devmgmt"
+SCAN_FILE="/tmp/devmgmt.scan"
+SCAN_DIR="/tmp/devmgmt.scan.d"
+SCAN_TCP_PORTS="21 22 23 25 53 80 110 139 143 443 445 515 548 554 587 631 993 995 1194 1883 1935 2049 3389 3478 5000 5060 5222 5900 5901 7000 7681 8000 8008 8009 8080 8081 8088 8123 8443 8883 9100 32400"
+OVERLAY_OPT="1,255.255.255.255"
+DEFAULT_GROUP="untrusted"
+BUILTIN_GROUPS="untrusted trusted admin"
+RULES_CHANGED=0
+LAN_CIDR=""
+
+json_escape() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\000-\037'
+}
+
+log() {
+	logger -t "$PKG" "$1" 2>/dev/null || true
+}
+
+fail() {
+	log "error: $1"
+	printf '{"ok":false,"error":"%s"}\n' "$(json_escape "$1")"
+	exit 0
+}
+
+ok_json() {
+	printf '{"ok":true}\n'
+}
+
+# --- MAC helpers ---
+
+mac_norm() {
+	printf '%s' "${1:-}" | tr 'A-Z' 'a-z' | tr -cd '0-9a-f'
+}
+
+mac_pretty() {
+	local m
+	m=$(mac_norm "$1")
+	printf '%s' "$m" | sed 's/../&:/g; s/:$//'
+}
+
+valid_mac() {
+	[ ${#1} -eq 12 ] || return 1
+	case "$1" in *[!0-9a-f]*) return 1 ;; esac
+	return 0
+}
+
+clean_text() {
+	printf '%s' "${1:-}" | tr -d '\000-\037' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//'
+}
+
+valid_ipv4() {
+	local ip="${1:-}" old_ifs o
+	case "$ip" in ''|*[!0-9.]*) return 1 ;; esac
+	old_ifs=$IFS
+	IFS=.
+	set -- $ip
+	IFS=$old_ifs
+	[ $# -eq 4 ] || return 1
+	for o in "$@"; do
+		case "$o" in ''|*[!0-9]*|0?*) return 1 ;; esac
+		[ "$o" -le 255 ] 2>/dev/null || return 1
+	done
+	return 0
+}
+
+# ip_in_cidr <ip> <cidr>: true when the IPv4 address is inside the subnet.
+ip_in_cidr() {
+	awk -v ip="$1" -v cidr="$2" 'BEGIN {
+		n = split(ip, a, "."); k = split(cidr, c, "/"); m = split(c[1], b, ".");
+		if (n != 4 || k != 2 || m != 4) exit 1;
+		p = c[2] + 0;
+		if (p < 1 || p > 32) exit 1;
+		full = int(p / 8); rem = p % 8;
+		for (i = 1; i <= full; i++) if ((a[i] + 0) != (b[i] + 0)) exit 1;
+		if (rem > 0) {
+			v = 2 ^ (8 - rem);
+			if (int((a[full + 1] + 0) / v) != int((b[full + 1] + 0) / v)) exit 1;
+		}
+		exit 0;
+	}'
+}
+
+# --- UCI helpers ---
+
+lan_dev_name() {
+	local d
+	d=$(uci -q get network.lan.device 2>/dev/null)
+	[ -n "$d" ] || d=$(uci -q get network.lan.ifname 2>/dev/null)
+	[ -n "$d" ] || d="br-lan"
+	set -- $d
+	printf '%s' "${1:-br-lan}"
+}
+
+lan_cidr_value() {
+	local d
+	d=$(lan_dev_name)
+	ip -4 route show dev "$d" scope link 2>/dev/null | awk '{ print $1; exit }'
+}
+
+# IPv4 address of the router on the LAN device.
+router_ip() {
+	local d
+	d=$(lan_dev_name)
+	ip -4 addr show dev "$d" 2>/dev/null | awk '$1 == "inet" { sub(/\/.*/, "", $2); print $2; exit }'
+}
+
+group_list() {
+	uci -q show "$PKG" 2>/dev/null | sed -n 's/^devmgmt\.\([^.=]*\)=group$/\1/p'
+}
+
+link_list() {
+	uci -q show "$PKG" 2>/dev/null | sed -n 's/^devmgmt\.\([^.=]*\)=link$/\1/p'
+}
+
+grant_list() {
+	uci -q show "$PKG" 2>/dev/null | sed -n 's/^devmgmt\.\(a_[^.=]*\)=grant$/\1/p'
+}
+
+rule_list() {
+	uci -q show "$PKG" 2>/dev/null | sed -n 's/^devmgmt\.\(r[0-9][0-9]*\)=rule$/\1/p'
+}
+
+group_exists() {
+	[ -n "${1:-}" ] && [ "$(uci -q get "$PKG.$1" 2>/dev/null)" = "group" ]
+}
+
+valid_gid() {
+	local g="${1:-}"
+	case "$g" in ''|*[!a-z0-9_]*) return 1 ;; esac
+	group_exists "$g"
+}
+
+is_builtin() {
+	case " $BUILTIN_GROUPS " in *" ${1:-} "*) return 0 ;; esac
+	return 1
+}
+
+ensure_config() {
+	if [ "$(uci -q get "$PKG.config" 2>/dev/null)" != "devmgmt" ]; then
+		uci set "$PKG.config=devmgmt"
+		uci set "$PKG.config.overlay=1"
+	fi
+}
+
+group_name() {
+	local n
+	n=$(uci -q get "$PKG.$1.name" 2>/dev/null)
+	[ -n "$n" ] || n="$1"
+	printf '%s' "$n"
+}
+
+# --- Devices ---
+
+# Fill $TMP.devices with "mac ip host online" (host "-" when unknown) and
+# $TMP.arp with the live neighbours on the LAN device.
+build_devices() {
+	local lan_dev mac host ip online _exp _rest _hw _flags hwaddr _mask dev
+	: > "$TMP.devices"
+	: > "$TMP.arp"
+	lan_dev=$(lan_dev_name)
+	if [ -r /proc/net/arp ]; then
+		while read -r ip _hw _flags hwaddr _mask dev _rest; do
+			[ "$ip" = "IP" ] && continue
+			[ "$dev" = "$lan_dev" ] || continue
+			case "${_flags:-0x0}" in 0x0) continue ;; esac
+			case "$hwaddr" in ''|00:00:00:00:00:00) continue ;; esac
+			mac=$(printf '%s' "$hwaddr" | tr 'A-Z' 'a-z')
+			grep -q "^$mac " "$TMP.arp" 2>/dev/null && continue
+			printf '%s %s\n' "$mac" "$ip" >> "$TMP.arp"
+		done < /proc/net/arp
+	fi
+	if [ -r /tmp/dhcp.leases ]; then
+		while read -r _exp mac ip host _rest; do
+			[ -n "${mac:-}" ] || continue
+			mac=$(printf '%s' "$mac" | tr 'A-Z' 'a-z')
+			[ -n "${host:-}" ] || host="-"
+			[ "$host" = "*" ] && host="-"
+			grep -q "^$mac " "$TMP.devices" && continue
+			online=0
+			grep -q "^$mac " "$TMP.arp" && online=1
+			printf '%s %s %s %s 1\n' "$mac" "$ip" "$host" "$online" >> "$TMP.devices"
+		done < /tmp/dhcp.leases
+	fi
+	while read -r mac ip; do
+		[ -n "${mac:-}" ] || continue
+		grep -q "^$mac " "$TMP.devices" && continue
+		printf '%s %s - 1 0\n' "$mac" "$ip" >> "$TMP.devices"
+	done < "$TMP.arp"
+}
+
+ip_for_mac() {
+	local m
+	m=$(mac_norm "$1")
+	[ -n "$m" ] || return 0
+	awk -v m="$m" '{ x = $1; gsub(/:/, "", x); if (x == m) { print $2; exit } }' "$TMP.devices" 2>/dev/null
+}
+
+host_for_mac() {
+	local m h
+	m=$(mac_norm "$1")
+	[ -n "$m" ] || return 0
+	h=$(awk -v m="$m" '{ x = $1; gsub(/:/, "", x); if (x == m) { print $3; exit } }' "$TMP.devices" 2>/dev/null)
+	[ "$h" = "-" ] && h=""
+	printf '%s' "$h"
+}
+
+eff_group() {
+	local g
+	g=$(uci -q get "$PKG.d_$(mac_norm "$1").group" 2>/dev/null)
+	if [ -z "$g" ] || ! group_exists "$g"; then
+		g="$DEFAULT_GROUP"
+	fi
+	printf '%s' "$g"
+}
+
+device_sig() {
+	awk 'NF >= 2 { print $1 "=" $2 }' "$TMP.devices" 2>/dev/null | sort
+}
+
+ips_in_group() {
+	local want="$1" mac ip host online g out=""
+	[ -r "$TMP.devices" ] || { printf ''; return 0; }
+	while read -r mac ip host online leased; do
+		[ -n "${ip:-}" ] || continue
+		g=$(eff_group "$mac")
+		[ "$g" = "$want" ] || continue
+		out="$out${out:+, }$ip"
+	done < "$TMP.devices"
+	printf '%s' "$out"
+}
+
+# --- Validation helpers ---
+
+PRESET_IDS="all cast airplay printer smb ssh remote custom"
+
+valid_preset() {
+	local p
+	for p in $PRESET_IDS; do
+		[ "$p" = "${1:-}" ] && return 0
+	done
+	return 1
+}
+
+preset_name() {
+	case "$1" in
+		all) printf 'All ports' ;;
+		cast) printf 'Cast (Chromecast)' ;;
+		airplay) printf 'AirPlay (Apple)' ;;
+		printer) printf 'Printer' ;;
+		smb) printf 'File share (SMB)' ;;
+		ssh) printf 'SSH / Terminal' ;;
+		remote) printf 'Remote desktop (RDP, VNC)' ;;
+		custom) printf 'Custom ports' ;;
+		*) printf '%s' "$1" ;;
+	esac
+}
+
+preset_desc() {
+	case "$1" in
+		all) printf 'Everything this device offers: every protocol and port.' ;;
+		cast) printf 'Screen and media casting from phones, tablets and the Chrome browser.' ;;
+		airplay) printf 'Screen mirroring and audio to an Apple TV or HomePod.' ;;
+		printer) printf 'Printing with IPP, LPD and raw print (AirPrint and most printers).' ;;
+		smb) printf 'Shared folders on a NAS or computer (Windows and macOS file sharing).' ;;
+		ssh) printf 'Remote command line and secure file copy.' ;;
+		remote) printf 'Windows Remote Desktop and VNC screen sharing.' ;;
+		custom) printf 'Pick TCP, UDP or both, then the ports.' ;;
+	esac
+}
+
+# Print the rules of a preset as lines of "proto port-list", or "all".
+preset_rules() {
+	local id="$1" proto="${2:-}" ports="${3:-}"
+	case "$id" in
+		all) printf 'all\n' ;;
+		cast) printf 'tcp 8008-8009\nudp 32768-60999\n' ;;
+		airplay) printf 'tcp 5000,7000,7001,7100,49152-65535\nudp 6002,7010,7011,49152-65535\n' ;;
+		printer) printf 'tcp 515,631,9100\nudp 631\n' ;;
+		smb) printf 'tcp 139,445\nudp 137-138\n' ;;
+		ssh) printf 'tcp 22\n' ;;
+		remote) printf 'tcp 3389,5900-5901\nudp 3389\n' ;;
+		custom)
+			case "$proto" in
+				tcp) printf 'tcp %s\n' "$ports" ;;
+				udp) printf 'udp %s\n' "$ports" ;;
+				*) printf 'tcp %s\nudp %s\n' "$ports" "$ports" ;;
+			esac
+			;;
+	esac
+}
+
+# One line summary, e.g. "TCP 8008-8009, UDP 32768-60999".
+preset_summary() {
+	preset_rules "$1" "${2:-}" "${3:-}" | awk '{ if ($1 == "all") { printf "all ports and protocols"; next } printf "%s%s %s", (n++ ? ", " : ""), toupper($1), $2 }'
+}
+
+valid_proto() {
+	case "${1:-}" in tcp|udp|both) return 0 ;; esac
+	return 1
+}
+
+# Print ports normalised as "80,443,8000-8010", or fail.
+norm_ports() {
+	local raw tok a b out="" old_ifs
+	raw=$(printf '%s' "${1:-}" | tr ' ,' ',,' | tr -s ',' | sed 's/^,//; s/,$//')
+	case "$raw" in ''|*[!0-9,-]*) return 1 ;; esac
+	old_ifs=$IFS
+	IFS=','
+	for tok in $raw; do
+		IFS=$old_ifs
+		case "$tok" in
+			'') return 1 ;;
+			*-*)
+				a=${tok%%-*}
+				b=${tok#*-}
+				case "$a" in ''|*[!0-9]*) return 1 ;; esac
+				case "$b" in ''|*[!0-9]*) return 1 ;; esac
+				[ "$a" -ge 1 ] 2>/dev/null || return 1
+				[ "$b" -ge "$a" ] 2>/dev/null || return 1
+				[ "$b" -le 65535 ] 2>/dev/null || return 1
+				out="$out${out:+,}$a-$b"
+				;;
+			*)
+				case "$tok" in *[!0-9]*) return 1 ;; esac
+				[ "$tok" -ge 1 ] 2>/dev/null || return 1
+				[ "$tok" -le 65535 ] 2>/dev/null || return 1
+				out="$out${out:+,}$tok"
+				;;
+		esac
+		IFS=','
+	done
+	IFS=$old_ifs
+	[ -n "$out" ] || return 1
+	printf '%s' "$out"
+	return 0
+}
+
+# --- Conntrack helpers ---
+# Cut open connections after a policy change so that old sessions do not
+# keep access. Needs the 'conntrack' tool (package 'conntrack').
+
+ct_bin() {
+	local c
+	for c in /usr/sbin/conntrack /usr/bin/conntrack /sbin/conntrack /bin/conntrack; do
+		if [ -x "$c" ]; then printf '%s' "$c"; return 0; fi
+	done
+	c=$(command -v conntrack 2>/dev/null) || c=""
+	[ -n "$c" ] && { printf '%s' "$c"; return 0; }
+	return 1
+}
+
+# Delete every flow of one device, in both directions.
+ct_flush_ip() {
+	local ip="${1:-}" c
+	[ -n "$ip" ] || return 0
+	c=$(ct_bin) || return 1
+	"$c" -D -s "$ip" >/dev/null 2>&1 || true
+	"$c" -D -d "$ip" >/dev/null 2>&1 || true
+	return 0
+}
+
+# Delete every flow whose two ends are both in the LAN subnet.
+ct_flush_lan() {
+	local cidr="${1:-}" c
+	[ -n "$cidr" ] || return 0
+	c=$(ct_bin) || return 1
+	"$c" -D -s "$cidr" -d "$cidr" >/dev/null 2>&1 || true
+	return 0
+}
+
+# --- Apply ---
+
+# Print nft "return" rules for "this group -> this address", with a preset or
+# custom ports.
+emit_rules() {
+	local lg="$1" tip="$2" preset="$3" proto="${4:-}" ports="${5:-}" pp pp_ports
+	preset_rules "$preset" "$proto" "$ports" | while read -r pp pp_ports; do
+		if [ "$pp" = "all" ]; then
+			printf '\t\tip saddr @g_%s ip daddr %s return\n' "$lg" "$tip"
+		else
+			printf '\t\tip saddr @g_%s ip daddr %s %s dport { %s } return\n' "$lg" "$tip" "$pp" "$pp_ports"
+		fi
+	done
+}
+
+# emit_flow <src> <dst> <proto> <ports>: one direction, two tab-indented lines.
+# <src> and <dst> are nft address expressions (a set like @g_x or an IPv4 address).
+emit_flow() {
+	local s="$1" d="$2" p="$3" pt="$4"
+	if [ "$pt" = "all" ]; then
+		case "$p" in
+			tcp) printf '\t\tip saddr %s ip daddr %s meta l4proto tcp return\n' "$s" "$d" ;;
+			udp) printf '\t\tip saddr %s ip daddr %s meta l4proto udp return\n' "$s" "$d" ;;
+			*) printf '\t\tip saddr %s ip daddr %s return\n' "$s" "$d" ;;
+		esac
+	else
+		case "$p" in
+			tcp|udp) printf '\t\tip saddr %s ip daddr %s %s dport { %s } return\n' "$s" "$d" "$p" "$pt" ;;
+			*)
+				printf '\t\tip saddr %s ip daddr %s tcp dport { %s } return\n' "$s" "$d" "$pt"
+				printf '\t\tip saddr %s ip daddr %s udp dport { %s } return\n' "$s" "$d" "$pt"
+				;;
+		esac
+	fi
+}
+
+# Resolve one end of a rule to an nft address expression. Prints nothing if it
+# cannot be resolved (for example a device with no address yet).
+# end_expr <group> <mac> <ip>
+end_expr() {
+	if [ -n "${1:-}" ]; then
+		printf '@g_%s' "$1"
+	elif [ -n "${2:-}" ]; then
+		ip_for_mac "$2"
+	elif [ -n "${3:-}" ]; then
+		printf '%s' "$3"
+	fi
+}
+
+# Write the nftables rules into $TMP.nft. Uses the globals $lan_dev, $lan_cidr.
+write_nft() {
+	local g elems sec lg lmac lip preset proto ports full peers pp pp_ports ltarget rip
+	local sg sm dg dm dip both se de
+	{
+		echo "table inet devmgmt"
+		echo "delete table inet devmgmt"
+		echo "table inet devmgmt {"
+		printf '\tset clients { type ipv4_addr; flags interval; elements = { %s } }\n' "$lan_cidr"
+		for g in $(group_list); do
+			elems=$(ips_in_group "$g")
+			if [ -n "$elems" ]; then
+				printf '\tset g_%s { type ipv4_addr; elements = { %s } }\n' "$g" "$elems"
+			else
+				printf '\tset g_%s { type ipv4_addr; }\n' "$g"
+			fi
+		done
+		echo "	chain forward {"
+		echo "		type filter hook forward priority -10; policy accept;"
+		printf '\t\tiifname != "%s" return\n' "$lan_dev"
+		echo "		meta nfproto != ipv4 return"
+		printf '\t\toifname != "%s" return\n' "$lan_dev"
+		echo "		ip saddr != @clients drop"
+		echo "		ip daddr != @clients drop"
+		echo "		ct state established,related return"
+		for g in $(group_list); do
+			full=$(uci -q get "$PKG.$g.full" 2>/dev/null)
+			if [ "$full" = "1" ]; then
+				printf '\t\tip saddr @g_%s return\n' "$g"
+				continue
+			fi
+			peers=$(uci -q get "$PKG.$g.peers" 2>/dev/null)
+			[ "$peers" = "1" ] && printf '\t\tip saddr @g_%s ip daddr @g_%s return\n' "$g" "$g"
+		done
+		for sec in $(link_list); do
+			lg=$(uci -q get "$PKG.$sec.group" 2>/dev/null)
+			group_exists "$lg" || continue
+			lmac=$(uci -q get "$PKG.$sec.mac" 2>/dev/null)
+			lip=$(ip_for_mac "$lmac")
+			[ -n "$lip" ] || continue
+			preset=$(uci -q get "$PKG.$sec.preset" 2>/dev/null)
+			proto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+			ports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+			emit_rules "$lg" "$lip" "$preset" "$proto" "$ports"
+		done
+		# Shared access for the whole group: group -> address (LAN devices).
+		rip=$(router_ip)
+		for sec in $(grant_list); do
+			lg=$(uci -q get "$PKG.$sec.group" 2>/dev/null)
+			group_exists "$lg" || continue
+			ltarget=$(uci -q get "$PKG.$sec.target" 2>/dev/null)
+			[ -n "$ltarget" ] || continue
+			[ "$ltarget" = "$rip" ] && continue
+			preset=$(uci -q get "$PKG.$sec.preset" 2>/dev/null)
+			proto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+			ports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+			emit_rules "$lg" "$ltarget" "$preset" "$proto" "$ports"
+		done
+		# Access rules: from one group or device to a group, device or address.
+		rip=$(router_ip)
+		for sec in $(rule_list); do
+			sg=$(uci -q get "$PKG.$sec.sgroup" 2>/dev/null)
+			sm=$(uci -q get "$PKG.$sec.smac" 2>/dev/null)
+			dg=$(uci -q get "$PKG.$sec.dgroup" 2>/dev/null)
+			dm=$(uci -q get "$PKG.$sec.dmac" 2>/dev/null)
+			dip=$(uci -q get "$PKG.$sec.dip" 2>/dev/null)
+			proto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+			ports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+			both=$(uci -q get "$PKG.$sec.both" 2>/dev/null)
+			if [ -n "$sg" ]; then group_exists "$sg" || continue; fi
+			if [ -n "$sm" ]; then valid_mac "$(mac_norm "$sm")" || continue; fi
+			if [ -n "$dg" ]; then group_exists "$dg" || continue; fi
+			[ -n "$dip" ] && [ "$dip" = "$rip" ] && continue
+			se=$(end_expr "$sg" "$sm" "")
+			de=$(end_expr "$dg" "$dm" "$dip")
+			[ -n "$se" ] && [ -n "$de" ] || continue
+			emit_flow "$se" "$de" "$proto" "$ports"
+			[ "$both" = "1" ] && emit_flow "$de" "$se" "$proto" "$ports"
+		done
+		echo "		drop"
+		echo "	}"
+		echo "	chain input {"
+		echo "		type filter hook input priority -10; policy accept;"
+		printf '\t\tiifname != "%s" return\n' "$lan_dev"
+		echo "		meta nfproto != ipv4 return"
+		echo "		udp sport 68 udp dport 67 return"
+		echo "		ip saddr != @clients drop"
+		echo "		ct state established,related return"
+		echo "		icmp type echo-request return"
+		echo "		udp dport 67 return"
+		echo "		udp dport 53 return"
+		echo "		tcp dport 53 return"
+		echo "		tcp dport { 80, 443 } return"
+		for g in $(group_list); do
+			full=$(uci -q get "$PKG.$g.full" 2>/dev/null)
+			[ "$full" = "1" ] && printf '\t\tip saddr @g_%s return\n' "$g"
+		done
+		# Shared access for the whole group: group -> this router (other ports).
+		if [ -n "$rip" ]; then
+			for sec in $(grant_list); do
+				lg=$(uci -q get "$PKG.$sec.group" 2>/dev/null)
+				group_exists "$lg" || continue
+				ltarget=$(uci -q get "$PKG.$sec.target" 2>/dev/null)
+				[ "$ltarget" = "$rip" ] || continue
+				preset=$(uci -q get "$PKG.$sec.preset" 2>/dev/null)
+				proto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+				ports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+				emit_rules "$lg" "$ltarget" "$preset" "$proto" "$ports"
+			done
+		fi
+		# Access rules that point at this router.
+		if [ -n "$rip" ]; then
+			for sec in $(rule_list); do
+				sg=$(uci -q get "$PKG.$sec.sgroup" 2>/dev/null)
+				sm=$(uci -q get "$PKG.$sec.smac" 2>/dev/null)
+				dip=$(uci -q get "$PKG.$sec.dip" 2>/dev/null)
+				[ "$dip" = "$rip" ] || continue
+				proto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+				ports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+				if [ -n "$sg" ]; then group_exists "$sg" || continue; fi
+				if [ -n "$sm" ]; then valid_mac "$(mac_norm "$sm")" || continue; fi
+				se=$(end_expr "$sg" "$sm" "")
+				[ -n "$se" ] || continue
+				emit_flow "$se" "$dip" "$proto" "$ports"
+			done
+		fi
+		echo "		drop"
+		echo "	}"
+		echo "}"
+	} > "$TMP.nft"
+}
+
+apply_all() {
+	local lan_dev lan_cidr overlay changed_net cur has out
+	build_devices
+	lan_dev=$(lan_dev_name)
+	lan_cidr=$(ip -4 route show dev "$lan_dev" scope link 2>/dev/null | awk '{ print $1; exit }')
+	if [ -z "$lan_cidr" ]; then
+		log "apply: no IPv4 subnet on LAN device $lan_dev"
+		return 1
+	fi
+	LAN_CIDR="$lan_cidr"
+	RULES_CHANGED=0
+	overlay=$(uci -q get "$PKG.config.overlay" 2>/dev/null)
+	[ "$overlay" = "0" ] || overlay=1
+
+	changed_net=0
+	if [ "$(uci -q get dhcp.lan 2>/dev/null)" = "dhcp" ]; then
+		cur=$(uci -q get dhcp.lan.dhcp_option 2>/dev/null)
+		has=0
+		case " $cur " in *" $OVERLAY_OPT "*) has=1 ;; esac
+		if [ "$overlay" = "1" ] && [ "$has" = "0" ]; then
+			uci add_list "dhcp.lan.dhcp_option=$OVERLAY_OPT" || return 1
+			changed_net=1
+		elif [ "$overlay" = "0" ] && [ "$has" = "1" ]; then
+			uci del_list "dhcp.lan.dhcp_option=$OVERLAY_OPT" || return 1
+			changed_net=1
+		fi
+		if [ "$changed_net" = "1" ]; then
+			uci -q commit dhcp || return 1
+		fi
+	fi
+
+	if [ "$overlay" = "1" ]; then
+		write_nft
+		if [ -f "$TMP.rules" ] && cmp -s "$TMP.nft" "$TMP.rules"; then
+			RULES_CHANGED=0
+		else
+			RULES_CHANGED=1
+		fi
+		out=$(nft -f "$TMP.nft" 2>&1) || {
+			log "apply: nft failed: $out"
+			return 1
+		}
+		cp "$TMP.nft" "$TMP.rules" 2>/dev/null || true
+		[ -w "/proc/sys/net/ipv4/conf/$lan_dev/send_redirects" ] && echo 0 > "/proc/sys/net/ipv4/conf/$lan_dev/send_redirects" 2>/dev/null
+		[ -w "/proc/sys/net/ipv4/conf/all/send_redirects" ] && echo 0 > "/proc/sys/net/ipv4/conf/all/send_redirects" 2>/dev/null
+		device_sig > "$TMP.applied"
+	else
+		nft delete table inet devmgmt 2>/dev/null || true
+		rm -f "$TMP.applied" "$TMP.rules"
+	fi
+	if [ "$changed_net" = "1" ]; then
+		/etc/init.d/dnsmasq reload </dev/null >/dev/null 2>&1 || true
+	fi
+	log "apply done: overlay=$overlay net=$changed_net rules_changed=$RULES_CHANGED"
+	return 0
+}
+
+# --- Scan and connections ---
+
+# Name of a service on a port. Used for open ports and live connections.
+port_name() {
+	case "$1" in
+		21) printf 'FTP file transfer' ;;
+		22) printf 'SSH / Terminal' ;;
+		23) printf 'Telnet (unsafe)' ;;
+		25|465|587) printf 'Mail send (SMTP)' ;;
+		53) printf 'DNS' ;;
+		67|68) printf 'DHCP (address)' ;;
+		80) printf 'Web page (HTTP)' ;;
+		110) printf 'Mail (POP3)' ;;
+		123) printf 'Time sync (NTP)' ;;
+		137|138) printf 'Windows share (NetBIOS)' ;;
+		139|445) printf 'File share (SMB)' ;;
+		143) printf 'Mail (IMAP)' ;;
+		161) printf 'Network info (SNMP)' ;;
+		389|636) printf 'Directory (LDAP)' ;;
+		443) printf 'Secure web page (HTTPS)' ;;
+		515|631|9100) printf 'Printer' ;;
+		548) printf 'Mac file share (AFP)' ;;
+		554) printf 'Camera stream (RTSP)' ;;
+		853) printf 'DNS over TLS' ;;
+		993) printf 'Mail (IMAPS)' ;;
+		995) printf 'Mail (POP3S)' ;;
+		1194) printf 'VPN (OpenVPN)' ;;
+		1883|8883) printf 'Home automation (MQTT)' ;;
+		1900) printf 'Device discovery (SSDP)' ;;
+		1935) printf 'Live video (RTMP)' ;;
+		2049) printf 'File share (NFS)' ;;
+		3389) printf 'Remote desktop' ;;
+		3478|5349) printf 'Video call (STUN/TURN)' ;;
+		5060|5061) printf 'Calls (SIP)' ;;
+		5222) printf 'Chat (XMPP)' ;;
+		5228|5229|5230) printf 'Google services' ;;
+		5353) printf 'Local discovery (mDNS)' ;;
+		5357) printf 'Printer discovery (WSD)' ;;
+		5900|5901) printf 'VNC screen' ;;
+		5000|7000|7001|7100) printf 'AirPlay' ;;
+		8008|8009) printf 'Cast (Chromecast)' ;;
+		8000|8080|8081) printf 'Web page (other)' ;;
+		8123) printf 'Home Assistant' ;;
+		8443) printf 'Secure web page (other)' ;;
+		32400) printf 'Plex' ;;
+		8088) printf 'VPN switcher' ;;
+		7681) printf 'Terminal (ttyd)' ;;
+		51820) printf 'VPN (WireGuard)' ;;
+		*) printf 'Port %s' "$1" ;;
+	esac
+}
+
+# Likely type of traffic for a live connection, using protocol and port.
+flow_name() {
+	local proto="$1" port="$2"
+	case "$proto:$port" in
+		tcp:443) printf 'Secure web (HTTPS)' ;;
+		udp:443) printf 'Web video (QUIC / HTTP/3)' ;;
+		udp:53|tcp:53) printf 'DNS lookup' ;;
+		udp:123) printf 'Time sync (NTP)' ;;
+		udp:3478|tcp:3478) printf 'Video call (STUN)' ;;
+		udp:500|udp:4500) printf 'VPN (IPsec)' ;;
+		udp:1194|tcp:1194) printf 'VPN (OpenVPN)' ;;
+		udp:51820) printf 'VPN (WireGuard)' ;;
+		udp:554) printf 'Camera stream (RTSP)' ;;
+		*) port_name "$port" ;;
+	esac
+}
+
+# Access preset that covers a service, or nothing for a plain TCP port rule.
+port_preset() {
+	case "$1" in
+		22) printf 'ssh' ;;
+		139|445) printf 'smb' ;;
+		515|631|9100) printf 'printer' ;;
+		3389|5900|5901) printf 'remote' ;;
+		5000|7000|7001|7100) printf 'airplay' ;;
+		8008|8009) printf 'cast' ;;
+		*) printf '' ;;
+	esac
+}
+
+NC_CMD=""
+
+# Find a netcat program for the port test (busybox has nc on most routers).
+nc_init() {
+	local c b
+	NC_CMD=""
+	c=$(command -v nc 2>/dev/null) || c=""
+	if [ -n "$c" ] && [ -x "$c" ]; then
+		NC_CMD="$c"
+		return 0
+	fi
+	for b in /bin/busybox /usr/bin/busybox /sbin/busybox; do
+		if [ -x "$b" ] && "$b" --list 2>/dev/null | grep -qx nc; then
+			NC_CMD="$b nc"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# One TCP connection test with a short timeout.
+tcp_open() {
+	# shellcheck disable=SC2086
+	$NC_CMD -w 1 "$1" "$2" </dev/null >/dev/null 2>&1
+}
+
+# Ping every address in the /24 of the router address (inside the LAN subnet)
+# to fill the ARP table. Small batches keep the router responsive.
+scan_ping_sweep() {
+	local cidr rip ip n=0 ips_file="$SCAN_DIR/ips"
+	cidr=$(lan_cidr_value)
+	rip=$(router_ip)
+	[ -n "$cidr" ] && [ -n "$rip" ] || return 0
+	awk -v cidr="$cidr" -v rip="$rip" '
+	function in_cidr(addr,   n,a,k,c,m,b,p,full,rem,v,i) {
+		n = split(addr, a, "."); k = split(cidr, c, "/"); m = split(c[1], b, ".");
+		if (k != 2 || m != 4 || n != 4) return 0;
+		p = c[2] + 0; full = int(p / 8); rem = p % 8;
+		for (i = 1; i <= full; i++) if ((a[i] + 0) != (b[i] + 0)) return 0;
+		if (rem > 0) { v = 2 ^ (8 - rem); if (int((a[full + 1] + 0) / v) != int((b[full + 1] + 0) / v)) return 0; }
+		return 1;
+	}
+	BEGIN {
+		split(rip, r, ".");
+		base = r[1] "." r[2] "." r[3] ".";
+		for (i = 1; i <= 254; i++) {
+			addr = base i;
+			if (addr == rip) continue;
+			if (in_cidr(addr)) print addr;
+		}
+	}' > "$ips_file" 2>/dev/null || return 0
+	while read -r ip; do
+		[ -n "${ip:-}" ] || continue
+		ping -c 1 -W 1 -q "$ip" >/dev/null 2>&1 &
+		n=$((n + 1))
+		if [ "$n" -ge 48 ]; then wait; n=0; fi
+	done < "$ips_file"
+	wait
+	return 0
+}
+
+# Test the common TCP ports of one address. Open ports go to the output file.
+scan_ports_for() {
+	local ip="$1" out="$2" p
+	: > "$out"
+	for p in $SCAN_TCP_PORTS; do
+		( tcp_open "$ip" "$p" && printf '%s\n' "$p" >> "$out" ) &
+	done
+	wait
+}
+
+# Print a JSON array of open ports from one probe file.
+# kind "router" hides the ports that are always open (DNS, admin page).
+emit_ports() {
+	local file="$1" kind="$2" first=1 p name preset
+	[ -r "$file" ] || { printf '[]'; return 0; }
+	printf '['
+	for p in $(sort -n "$file" 2>/dev/null | uniq); do
+		case "$p" in ''|*[!0-9]*) continue ;; esac
+		if [ "$kind" = "router" ]; then
+			case "$p" in 53|80|443) continue ;; esac
+			preset=""
+		else
+			preset=$(port_preset "$p")
+		fi
+		name=$(port_name "$p")
+		[ "$first" = "1" ] || printf ','
+		first=0
+		printf '{"port":%s,"name":"%s","preset":"%s"}' "$p" "$(json_escape "$name")" "$preset"
+	done
+	printf ']'
+}
+
+# Print a JSON array of live connections: outgoing traffic from a LAN device
+# to the internet, incoming traffic to a LAN device, and local traffic between
+# LAN devices or to this router. One row per protocol, direction, source,
+# source port, target, target port, state and traffic type.
+emit_flows() {
+	local cidr rip proto dir s sp d dp state n first=1 lines c raw name
+	cidr=$(lan_cidr_value)
+	rip=$(router_ip)
+	[ -n "$cidr" ] || return 0
+	raw=""
+	if [ -r /proc/net/nf_conntrack ]; then raw=$(cat /proc/net/nf_conntrack 2>/dev/null) || raw=""; fi
+	if [ -z "$raw" ]; then
+		c=$(ct_bin) || c=""
+		if [ -n "$c" ]; then raw=$("$c" -L 2>/dev/null) || raw=""; fi
+	fi
+	[ -n "$raw" ] || return 0
+	lines=$(printf '%s\n' "$raw" | awk -v cidr="$cidr" -v rip="$rip" '
+	function in_cidr(addr,   n,a,k,c,m,b,p,full,rem,v,i) {
+		n = split(addr, a, "."); k = split(cidr, c, "/"); m = split(c[1], b, ".");
+		if (k != 2 || m != 4 || n != 4) return 0;
+		p = c[2] + 0; full = int(p / 8); rem = p % 8;
+		for (i = 1; i <= full; i++) if ((a[i] + 0) != (b[i] + 0)) return 0;
+		if (rem > 0) { v = 2 ^ (8 - rem); if (int((a[full + 1] + 0) / v) != int((b[full + 1] + 0) / v)) return 0; }
+		return 1;
+	}
+	function special(addr,   a) { split(addr, a, "."); return (a[1] + 0 == 0 || a[1] + 0 >= 224); }
+	$1 == "ipv4" { proto = $3; state = ($6 ~ /=/) ? "-" : $6 }
+	$1 == "tcp" || $1 == "udp" { proto = $1; state = ($4 ~ /=/) ? "-" : $4 }
+	$1 == "ipv4" || $1 == "tcp" || $1 == "udp" {
+		if (proto != "tcp" && proto != "udp") next;
+		s = ""; d = ""; sp = ""; dp = "";
+		for (i = 1; i <= NF; i++) {
+			if ($i !~ /=/) continue;
+			split($i, kv, "=");
+			if (s == "" && kv[1] == "src") s = kv[2];
+			else if (d == "" && kv[1] == "dst") d = kv[2];
+			else if (sp == "" && kv[1] == "sport") sp = kv[2];
+			else if (dp == "" && kv[1] == "dport") dp = kv[2];
+		}
+		if (s == "" || d == "" || sp == "" || dp == "") next;
+		if (s == d || s == rip) next;
+		sl = in_cidr(s); dl = in_cidr(d);
+		if (sl) {
+			if (d == rip) {
+				if (dp == "53" || dp == "67" || dp == "68" || dp == "80" || dp == "443") next;
+				dir = "local";
+			} else if (dl || special(d)) dir = "local";
+			else dir = "out";
+		} else if (dl && d != rip) {
+			if (special(s)) next;
+			dir = "in";
+		} else next;
+		key = proto SUBSEP dir SUBSEP s SUBSEP sp SUBSEP d SUBSEP dp;
+		if (!(key in cnt)) { order[++nn] = key; pr[key] = proto; dr[key] = dir; ss[key] = s; spp[key] = sp; dd[key] = d; dpp[key] = dp; st[key] = state; }
+		cnt[key]++;
+	}
+	END {
+		for (i = 1; i <= nn; i++) {
+			k = order[i];
+			printf "%s %s %s %s %s %s %s %d\n", pr[k], dr[k], ss[k], spp[k], dd[k], dpp[k], st[k], cnt[k];
+		}
+	}' 2>/dev/null | sort -k2,2 -k3,3 -k6,6n | head -n 150)
+	[ -n "$lines" ] || return 0
+	printf '%s\n' "$lines" | while read -r proto dir s sp d dp state n; do
+		[ -n "${proto:-}" ] || continue
+		name=$(flow_name "$proto" "$dp")
+		[ "$first" = "1" ] || printf ','
+		first=0
+		printf '{"proto":"%s","dir":"%s","sip":"%s","sport":"%s","dip":"%s","dport":"%s","state":"%s","name":"%s","n":%s}' \
+			"$proto" "$dir" "$(json_escape "$s")" "$(json_escape "$sp")" "$(json_escape "$d")" "$(json_escape "$dp")" "$(json_escape "$state")" "$(json_escape "$name")" "$n"
+	done
+}
+
+# --- Commands ---
+
+cmd_status() {
+	local overlay overlay_on cur lan_dev lan_cidr first g name desc builtin peers full order cnt
+	local sec mac ip host online leased grp preset proto ports ct outn inn gn p tg gt rip
+	local scan_ok=0 scan_age=0 sts now
+	build_devices
+	lan_dev=$(lan_dev_name)
+	lan_cidr=$(ip -4 route show dev "$lan_dev" scope link 2>/dev/null | awk '{ print $1; exit }')
+	overlay=$(uci -q get "$PKG.config.overlay" 2>/dev/null)
+	[ "$overlay" = "0" ] || overlay=1
+
+	overlay_on=0
+	if [ "$overlay" = "1" ]; then
+		cur=$(uci -q get dhcp.lan.dhcp_option 2>/dev/null)
+		case " $cur " in *" $OVERLAY_OPT "*) overlay_on=1 ;; esac
+		# Re-apply when the rules are missing, the DHCP option is missing,
+		# or the device-to-IP map changed since the last apply.
+		if [ "$overlay_on" = "0" ] || [ ! -f "$TMP.applied" ] || [ "$(device_sig)" != "$(cat "$TMP.applied" 2>/dev/null)" ]; then
+			overlay_on=0
+			if apply_all >/dev/null 2>&1; then
+				cur=$(uci -q get dhcp.lan.dhcp_option 2>/dev/null)
+				case " $cur " in *" $OVERLAY_OPT "*) overlay_on=1 ;; esac
+			fi
+		fi
+	fi
+
+	ct=0
+	[ -n "$(ct_bin)" ] && ct=1
+	: > "$TMP.linkcount"
+	for sec in $(link_list); do
+		g=$(uci -q get "$PKG.$sec.group" 2>/dev/null)
+		mac=$(uci -q get "$PKG.$sec.mac" 2>/dev/null)
+		[ -n "$g" ] && [ -n "$mac" ] || continue
+		group_exists "$g" || continue
+		echo "out $g" >> "$TMP.linkcount"
+		tg=$(eff_group "$mac")
+		[ "$tg" != "$g" ] && echo "in $tg" >> "$TMP.linkcount"
+	done
+	: > "$TMP.grantcount"
+	for sec in $(grant_list); do
+		g=$(uci -q get "$PKG.$sec.group" 2>/dev/null)
+		group_exists "$g" && echo "gr $g" >> "$TMP.grantcount"
+	done
+	rip=$(router_ip)
+	printf '{"ok":true,"build":"%s","overlay":%s,"overlay_on":%s,"lan_dev":"%s","lan_cidr":"%s","router_ip":"%s","default_group":"%s","conntrack":%s,"groups":[' \
+		"$BUILD" "$overlay" "$overlay_on" "$(json_escape "$lan_dev")" "$(json_escape "$lan_cidr")" "$(json_escape "$rip")" "$DEFAULT_GROUP" "$ct"
+	first=1
+	for g in $(group_list); do
+		name=$(uci -q get "$PKG.$g.name" 2>/dev/null)
+		[ -n "$name" ] || name="$g"
+		desc=$(uci -q get "$PKG.$g.desc" 2>/dev/null)
+		builtin=0
+		is_builtin "$g" && builtin=1
+		peers=$(uci -q get "$PKG.$g.peers" 2>/dev/null)
+		case "$peers" in 0|1) ;; *) peers=0 ;; esac
+		full=$(uci -q get "$PKG.$g.full" 2>/dev/null)
+		case "$full" in 0|1) ;; *) full=0 ;; esac
+		order=$(uci -q get "$PKG.$g.order" 2>/dev/null)
+		case "$order" in ''|*[!0-9]*) order=99 ;; esac
+		cnt=0
+		if [ -r "$TMP.devices" ]; then
+			while read -r mac ip host online leased; do
+				[ -n "${mac:-}" ] || continue
+				if [ "$(eff_group "$mac")" = "$g" ]; then
+					cnt=$((cnt + 1))
+				fi
+			done < "$TMP.devices"
+		fi
+		outn=$(grep -c "^out $g$" "$TMP.linkcount" 2>/dev/null) || true
+		inn=$(grep -c "^in $g$" "$TMP.linkcount" 2>/dev/null) || true
+		gn=$(grep -c "^gr $g$" "$TMP.grantcount" 2>/dev/null) || true
+		if [ "$first" = "1" ]; then first=0; else printf ','; fi
+		printf '{"id":"%s","name":"%s","desc":"%s","builtin":%s,"peers":%s,"full":%s,"order":%s,"count":%s,"links":%s,"incoming":%s,"grants":%s}' \
+			"$g" "$(json_escape "$name")" "$(json_escape "$desc")" "$builtin" "$peers" "$full" "$order" "$cnt" "${outn:-0}" "${inn:-0}" "${gn:-0}"
+	done
+	printf '],"devices":['
+	first=1
+	if [ -r "$TMP.devices" ]; then
+		while read -r mac ip host online leased; do
+			[ -n "${mac:-}" ] || continue
+			[ "$host" = "-" ] && host=""
+			grp=$(eff_group "$mac")
+			if [ "$first" = "1" ]; then first=0; else printf ','; fi
+			printf '{"mac":"%s","ip":"%s","host":"%s","online":%s,"lease":%s,"group":"%s"}' \
+				"$(mac_pretty "$mac")" "$(json_escape "$ip")" "$(json_escape "$host")" "${online:-0}" "${leased:-0}" "$grp"
+		done < "$TMP.devices"
+	fi
+	printf '],"links":['
+	first=1
+	for sec in $(link_list); do
+		g=$(uci -q get "$PKG.$sec.group" 2>/dev/null)
+		mac=$(uci -q get "$PKG.$sec.mac" 2>/dev/null)
+		preset=$(uci -q get "$PKG.$sec.preset" 2>/dev/null)
+		proto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+		ports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+		[ -n "$g" ] && [ -n "$mac" ] || continue
+		if [ "$first" = "1" ]; then first=0; else printf ','; fi
+		printf '{"group":"%s","mac":"%s","preset":"%s","proto":"%s","ports":"%s"}' \
+			"$(json_escape "$g")" "$(mac_pretty "$mac")" "$(json_escape "$preset")" "$(json_escape "$proto")" "$(json_escape "$ports")"
+	done
+	printf '],"grants":['
+	first=1
+	for sec in $(grant_list); do
+		g=$(uci -q get "$PKG.$sec.group" 2>/dev/null)
+		gt=$(uci -q get "$PKG.$sec.target" 2>/dev/null)
+		preset=$(uci -q get "$PKG.$sec.preset" 2>/dev/null)
+		proto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+		ports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+		[ -n "$g" ] && [ -n "$gt" ] || continue
+		if [ "$first" = "1" ]; then first=0; else printf ','; fi
+		printf '{"group":"%s","target":"%s","preset":"%s","proto":"%s","ports":"%s"}' \
+			"$(json_escape "$g")" "$(json_escape "$gt")" "$(json_escape "$preset")" "$(json_escape "$proto")" "$(json_escape "$ports")"
+	done
+	printf '],"rules":['
+	first=1
+	for sec in $(rule_list); do
+		rsg=$(uci -q get "$PKG.$sec.sgroup" 2>/dev/null)
+		rsm=$(uci -q get "$PKG.$sec.smac" 2>/dev/null)
+		rdg=$(uci -q get "$PKG.$sec.dgroup" 2>/dev/null)
+		rdm=$(uci -q get "$PKG.$sec.dmac" 2>/dev/null)
+		rdip=$(uci -q get "$PKG.$sec.dip" 2>/dev/null)
+		rproto=$(uci -q get "$PKG.$sec.proto" 2>/dev/null)
+		rports=$(uci -q get "$PKG.$sec.ports" 2>/dev/null)
+		rboth=$(uci -q get "$PKG.$sec.both" 2>/dev/null)
+		[ -n "$rsg$rsm" ] && [ -n "$rdg$rdm$rdip" ] || continue
+		if [ "$first" = "1" ]; then first=0; else printf ','; fi
+		printf '{"id":"%s","sgroup":"%s","smac":"%s","dgroup":"%s","dmac":"%s","dip":"%s","proto":"%s","ports":"%s","both":%s}' \
+			"$(json_escape "$sec")" "$(json_escape "$rsg")" "$(json_escape "$rsm")" "$(json_escape "$rdg")" "$(json_escape "$rdm")" "$(json_escape "$rdip")" \
+			"$(json_escape "$rproto")" "$(json_escape "$rports")" "$([ "$rboth" = "1" ] && echo 1 || echo 0)"
+	done
+	printf '],"presets":['
+	first=1
+	for p in $PRESET_IDS; do
+		if [ "$first" = "1" ]; then first=0; else printf ','; fi
+		printf '{"id":"%s","name":"%s","desc":"%s","rules":"%s"}' \
+			"$p" "$(json_escape "$(preset_name "$p")")" "$(json_escape "$(preset_desc "$p")")" "$(json_escape "$(preset_summary "$p")")"
+	done
+	printf ']'
+	if [ -r "$SCAN_FILE" ] && head -c 1 "$SCAN_FILE" 2>/dev/null | grep -q '{'; then
+		scan_ok=1
+		sts=$(sed -n 's/^{"ts":\([0-9][0-9]*\).*/\1/p' "$SCAN_FILE" 2>/dev/null | head -n 1)
+		if [ -n "$sts" ]; then
+			now=$(date +%s)
+			scan_age=$((now - sts))
+			[ "$scan_age" -ge 0 ] 2>/dev/null || scan_age=0
+		fi
+	fi
+	printf ',"scan_age":%s,"scan":' "$scan_age"
+	if [ "$scan_ok" = "1" ]; then cat "$SCAN_FILE"; else printf 'null'; fi
+	printf ',"flows":['
+	emit_flows
+	printf ']}\n'
+}
+
+# Find the devices, their common TCP services, and the live local connections.
+# The result is kept in $SCAN_FILE and shown again by status.
+cmd_scan() {
+	local start end dur tool=0 rip out="$SCAN_FILE.tmp" dir="$SCAN_DIR"
+	local mac ip host online leased grp first n
+	start=$(date +%s)
+	rm -rf "$dir"
+	mkdir -p "$dir" || fail "Could not prepare the scan."
+	rm -f "$out"
+	if nc_init; then tool=1; fi
+	scan_ping_sweep
+	build_devices
+	if [ "$tool" = "1" ]; then
+		rip=$(router_ip)
+		[ -n "$rip" ] && scan_ports_for "$rip" "$dir/router.ports"
+		n=0
+		while read -r mac ip host online leased; do
+			[ "${online:-0}" = "1" ] || continue
+			[ -n "${ip:-}" ] || continue
+			n=$((n + 1))
+			[ "$n" -le 24 ] || break
+			scan_ports_for "$ip" "$dir/$ip.ports"
+		done < "$TMP.devices"
+	fi
+	rip=$(router_ip)
+	end=$(date +%s); dur=$((end - start))
+	{
+		printf '{'
+		printf '"ts":%s,"dur":%s,"tool":%s,"router_ip":"%s","router":' "$end" "$dur" "$tool" "$(json_escape "$rip")"
+		emit_ports "$dir/router.ports" router
+		printf ',"hosts":['
+		first=1
+		if [ -r "$TMP.devices" ]; then
+			while read -r mac ip host online leased; do
+				[ -n "${mac:-}" ] || continue
+				[ "$host" = "-" ] && host=""
+				grp=$(eff_group "$mac")
+				[ "$first" = "1" ] || printf ','
+				first=0
+				printf '{"mac":"%s","ip":"%s","host":"%s","group":"%s","online":%s,"ports":' \
+					"$(mac_pretty "$mac")" "$(json_escape "$ip")" "$(json_escape "$host")" "$grp" "${online:-0}"
+				emit_ports "$dir/$ip.ports" host
+				printf '}'
+			done < "$TMP.devices"
+		fi
+		printf ']}\n'
+	} > "$out" || fail "Could not save the scan result."
+	mv "$out" "$SCAN_FILE" 2>/dev/null || cp "$out" "$SCAN_FILE" 2>/dev/null || true
+	rm -rf "$dir"
+	log "scan: tool=$tool dur=${dur}s"
+	if [ -r "$SCAN_FILE" ]; then
+		printf '{"ok":true,'
+		sed 's/^{//' "$SCAN_FILE"
+	else
+		printf '{"ok":true,"ts":%s,"dur":%s,"tool":0,"router_ip":"","router":[],"hosts":[]}\n' "$end" "$dur"
+	fi
+}
+
+cmd_apply() {
+	apply_all || fail "Could not apply the rules. Check the router log."
+	ok_json
+}
+
+cmd_overlay_set() {
+	local v="${1:-}"
+	case "$v" in 0|1) ;; *) fail "Use 0 or 1." ;; esac
+	ensure_config
+	uci set "$PKG.config.overlay=$v"
+	uci -q commit "$PKG" || fail "Could not save the setting."
+	apply_all || fail "The setting was saved, but the rules did not apply. Check the router log."
+	if [ "$v" = "1" ]; then
+		ct_flush_lan "$LAN_CIDR" || true
+	fi
+	ok_json
+}
+
+cmd_group_add() {
+	local name desc peers sec n
+	name=$(clean_text "${1:-}")
+	desc=$(clean_text "${2:-}")
+	peers="${3:-0}"
+	[ -n "$name" ] || fail "Type a group name."
+	[ ${#name} -le 30 ] || fail "The group name is too long (30 characters max)."
+	desc=$(printf '%s' "$desc" | cut -c1-120)
+	case "$peers" in 0|1) ;; *) fail "Bad peer setting." ;; esac
+	sec=""
+	n=1
+	while [ "$n" -le 90 ]; do
+		if [ "$(uci -q get "$PKG.grp$n" 2>/dev/null)" != "group" ]; then
+			sec="grp$n"
+			break
+		fi
+		n=$((n + 1))
+	done
+	[ -n "$sec" ] || fail "Too many groups."
+	ensure_config
+	uci set "$PKG.$sec=group" || fail "Could not create the group."
+	uci set "$PKG.$sec.name=$name"
+	uci set "$PKG.$sec.desc=$desc"
+	uci set "$PKG.$sec.peers=$peers"
+	uci set "$PKG.$sec.full=0"
+	uci set "$PKG.$sec.builtin=0"
+	uci set "$PKG.$sec.order=$((10 + n))"
+	uci -q commit "$PKG" || fail "Could not save the group."
+	apply_all || fail "The group was saved, but the rules did not apply. Check the router log."
+	printf '{"ok":true,"id":"%s"}\n' "$sec"
+}
+
+cmd_group_update() {
+	local id="${1:-}" name desc peers
+	valid_gid "$id" || fail "That group does not exist."
+	name=$(clean_text "${2:-}")
+	desc=$(clean_text "${3:-}")
+	peers="${4:-0}"
+	[ -n "$name" ] || fail "Type a group name."
+	[ ${#name} -le 30 ] || fail "The group name is too long (30 characters max)."
+	desc=$(printf '%s' "$desc" | cut -c1-120)
+	case "$peers" in 0|1) ;; *) fail "Bad peer setting." ;; esac
+	uci set "$PKG.$id.name=$name"
+	uci set "$PKG.$id.desc=$desc"
+	uci set "$PKG.$id.peers=$peers"
+	uci -q commit "$PKG" || fail "Could not save the group."
+	apply_all || fail "The group was saved, but the rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_lan "$LAN_CIDR" || true
+	fi
+	ok_json
+}
+
+cmd_group_delete() {
+	local id="${1:-}" s
+	valid_gid "$id" || fail "That group does not exist."
+	if is_builtin "$id"; then fail "The three default groups cannot be deleted."; fi
+	for s in $(link_list); do
+		if [ "$(uci -q get "$PKG.$s.group" 2>/dev/null)" = "$id" ]; then
+			uci -q delete "$PKG.$s"
+		fi
+	done
+	for s in $(grant_list); do
+		if [ "$(uci -q get "$PKG.$s.group" 2>/dev/null)" = "$id" ]; then
+			uci -q delete "$PKG.$s"
+		fi
+	done
+	for s in $(rule_list); do
+		if [ "$(uci -q get "$PKG.$s.sgroup" 2>/dev/null)" = "$id" ] || [ "$(uci -q get "$PKG.$s.dgroup" 2>/dev/null)" = "$id" ]; then
+			uci -q delete "$PKG.$s"
+		fi
+	done
+	for s in $(uci -q show "$PKG" 2>/dev/null | sed -n 's/^devmgmt\.\(d_[^.=]*\)=device$/\1/p'); do
+		if [ "$(uci -q get "$PKG.$s.group" 2>/dev/null)" = "$id" ]; then
+			uci -q delete "$PKG.$s"
+		fi
+	done
+	uci -q delete "$PKG.$id"
+	uci -q commit "$PKG" || fail "Could not save the change."
+	apply_all || fail "The group was deleted, but the rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_lan "$LAN_CIDR" || true
+	fi
+	ok_json
+}
+
+cmd_device_set() {
+	local m g sec
+	m=$(mac_norm "${1:-}")
+	g="${2:-}"
+	valid_mac "$m" || fail "That device address is not valid."
+	valid_gid "$g" || fail "That group does not exist."
+	sec="d_$m"
+	if [ "$g" = "$DEFAULT_GROUP" ]; then
+		uci -q delete "$PKG.$sec" 2>/dev/null
+	else
+		ensure_config
+		uci set "$PKG.$sec=device"
+		uci set "$PKG.$sec.mac=$(mac_pretty "$m")"
+		uci set "$PKG.$sec.group=$g"
+	fi
+	uci -q commit "$PKG" || fail "Could not save the device."
+	apply_all || fail "The device was saved, but the rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_ip "$(ip_for_mac "$m")" || true
+	fi
+	ok_json
+}
+
+cmd_link_set() {
+	local g m preset proto ports sec
+	g="${1:-}"
+	m=$(mac_norm "${2:-}")
+	preset="${3:-}"
+	proto="${4:-}"
+	ports="${5:-}"
+	valid_gid "$g" || fail "That group does not exist."
+	valid_mac "$m" || fail "That device address is not valid."
+	valid_preset "$preset" || fail "Pick a valid access type."
+	if [ "$preset" = "custom" ]; then
+		valid_proto "$proto" || fail "Pick TCP, UDP or both."
+		ports=$(norm_ports "$ports") || fail "Type valid ports, for example 80,443,8000-8010."
+	else
+		proto=""
+		ports=""
+	fi
+	ensure_config
+	sec="k_${g}_$m"
+	uci set "$PKG.$sec=link"
+	uci set "$PKG.$sec.group=$g"
+	uci set "$PKG.$sec.mac=$(mac_pretty "$m")"
+	uci set "$PKG.$sec.preset=$preset"
+	if [ "$preset" = "custom" ]; then
+		uci set "$PKG.$sec.proto=$proto"
+		uci set "$PKG.$sec.ports=$ports"
+	else
+		uci -q delete "$PKG.$sec.proto" 2>/dev/null
+		uci -q delete "$PKG.$sec.ports" 2>/dev/null
+	fi
+	uci -q commit "$PKG" || fail "Could not save the access rule."
+	apply_all || fail "The rule was saved, but the firewall rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_ip "$(ip_for_mac "$m")" || true
+	fi
+	ok_json
+}
+
+cmd_link_delete() {
+	local g="${1:-}" m sec
+	m=$(mac_norm "${2:-}")
+	valid_gid "$g" || fail "That group does not exist."
+	valid_mac "$m" || fail "That device address is not valid."
+	sec="k_${g}_$m"
+	uci -q delete "$PKG.$sec" 2>/dev/null || fail "That access rule does not exist."
+	uci -q commit "$PKG" || fail "Could not save the change."
+	apply_all || fail "The rule was removed, but the firewall rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_ip "$(ip_for_mac "$m")" || true
+	fi
+	ok_json
+}
+
+# Cut a device's open connections and make dnsmasq forget its lease.
+# dnsmasq only reads the lease file at start, so stop, edit, start.
+cmd_device_kick() {
+	local m ip c had_lease=0
+	m=$(mac_norm "${1:-}")
+	valid_mac "$m" || fail "That device address is not valid."
+	build_devices
+	ip=$(ip_for_mac "$m")
+	c=$(ct_bin) || true
+	if [ -n "$c" ] && [ -n "$ip" ]; then
+		ct_flush_ip "$ip" || true
+	fi
+	if [ -r /tmp/dhcp.leases ] && awk -v m="$m" '{ x = tolower($2); gsub(/:/, "", x); if (x == m) f = 1 } END { exit !f }' /tmp/dhcp.leases; then
+		had_lease=1
+		[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq stop >/dev/null 2>&1
+		awk -v m="$m" '{ x = tolower($2); gsub(/:/, "", x); if (x != m) print }' /tmp/dhcp.leases > "$TMP.leases.tmp" 2>/dev/null
+		cat "$TMP.leases.tmp" > /tmp/dhcp.leases 2>/dev/null
+		rm -f "$TMP.leases.tmp"
+		[ -x /etc/init.d/dnsmasq ] && /etc/init.d/dnsmasq start >/dev/null 2>&1
+	fi
+	apply_all >/dev/null 2>&1 || true
+	log "kick: $m ip=$ip lease=$had_lease ct=$([ -n "$c" ] && echo 1 || echo 0)"
+	printf '{"ok":true,"ip":"%s","lease_removed":%s,"conntrack":%s}\n' "$(json_escape "$ip")" "$had_lease" "$([ -n "$c" ] && echo 1 || echo 0)"
+}
+
+# Shared access for a whole group to one address (this router or a LAN device)
+# on a preset or custom ports.
+cmd_grant_set() {
+	local g ip preset proto ports sec cidr ipkey
+	g="${1:-}"
+	ip="${2:-}"
+	preset="${3:-}"
+	proto="${4:-}"
+	ports="${5:-}"
+	valid_gid "$g" || fail "That group does not exist."
+	valid_ipv4 "$ip" || fail "Type a valid IPv4 address, for example 192.168.1.1 or 192.168.1.50."
+	cidr=$(lan_cidr_value)
+	if [ -n "$cidr" ] && ! ip_in_cidr "$ip" "$cidr"; then
+		fail "Type an address on your local network, for example this router or a local device."
+	fi
+	valid_preset "$preset" || fail "Pick a valid access type."
+	if [ "$preset" = "custom" ]; then
+		valid_proto "$proto" || fail "Pick TCP, UDP or both."
+		ports=$(norm_ports "$ports") || fail "Type valid ports, for example 8088 or 80,443,8000-8010."
+	else
+		proto=""
+		ports=""
+	fi
+	ensure_config
+	ipkey=$(printf '%s' "$ip" | tr '.' '_')
+	sec="a_${g}_$ipkey"
+	uci set "$PKG.$sec=grant"
+	uci set "$PKG.$sec.group=$g"
+	uci set "$PKG.$sec.target=$ip"
+	uci set "$PKG.$sec.preset=$preset"
+	if [ "$preset" = "custom" ]; then
+		uci set "$PKG.$sec.proto=$proto"
+		uci set "$PKG.$sec.ports=$ports"
+	else
+		uci -q delete "$PKG.$sec.proto" 2>/dev/null
+		uci -q delete "$PKG.$sec.ports" 2>/dev/null
+	fi
+	uci -q commit "$PKG" || fail "Could not save the access rule."
+	apply_all || fail "The rule was saved, but the firewall rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_ip "$ip" || true
+	fi
+	ok_json
+}
+
+cmd_grant_delete() {
+	local g="${1:-}" ip="${2:-}" key sec
+	valid_gid "$g" || fail "That group does not exist."
+	valid_ipv4 "$ip" || fail "That address is not valid."
+	key=$(printf '%s' "$ip" | tr '.' '_')
+	sec="a_${g}_$key"
+	[ "$(uci -q get "$PKG.$sec" 2>/dev/null)" = "grant" ] || fail "That access rule does not exist."
+	uci -q delete "$PKG.$sec" 2>/dev/null || true
+	uci -q commit "$PKG" || fail "Could not save the change."
+	apply_all || fail "The rule was removed, but the firewall rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_ip "$ip" || true
+	fi
+	ok_json
+}
+
+# Access rule: from a group or a device to a group, a device or an address.
+# rule-set <group|mac> <value> <group|mac|ip> <value> <tcp|udp|both> <all|ports> <0|1>
+cmd_rule_set() {
+	local sk sval dk dval proto ports both sg sm dg dm dip sid n ssec
+	sk="${1:-}"
+	sval="${2:-}"
+	dk="${3:-}"
+	dval="${4:-}"
+	proto="${5:-}"
+	ports="${6:-all}"
+	both="${7:-0}"
+	sg=""; sm=""; dg=""; dm=""; dip=""
+	case "$sk" in
+		group) valid_gid "$sval" || fail "Pick a group."; sg="$sval" ;;
+		mac) sval=$(mac_norm "$sval"); valid_mac "$sval" || fail "Pick a device."; sm=$(mac_pretty "$sval") ;;
+		*) fail "Pick a group or a device for the start of the rule." ;;
+	esac
+	case "$dk" in
+		group) valid_gid "$dval" || fail "Pick a group."; dg="$dval" ;;
+		mac) dval=$(mac_norm "$dval"); valid_mac "$dval" || fail "Pick a device."; dm=$(mac_pretty "$dval") ;;
+		ip)
+			valid_ipv4 "$dval" || fail "Type a valid IPv4 address, for example 192.168.1.1."
+			local cidr
+			cidr=$(lan_cidr_value)
+			if [ -n "$cidr" ] && ! ip_in_cidr "$dval" "$cidr"; then
+				fail "Type an address on your local network, for example this router or a local device."
+			fi
+			dip="$dval"
+			;;
+		*) fail "Pick a group, a device or an address for the end of the rule." ;;
+	esac
+	valid_proto "$proto" || fail "Pick TCP, UDP or both."
+	if [ -z "$ports" ] || [ "$ports" = "all" ]; then
+		ports="all"
+	else
+		ports=$(norm_ports "$ports") || fail "Type valid ports, for example 8088 or 80,443,8000-8010."
+	fi
+	case "$both" in 0|1) ;; *) both=0 ;; esac
+	ensure_config
+	sid=""
+	for ssec in $(rule_list); do
+		if [ "$(uci -q get "$PKG.$ssec.sgroup" 2>/dev/null)" = "$sg" ] \
+			&& [ "$(uci -q get "$PKG.$ssec.smac" 2>/dev/null)" = "$sm" ] \
+			&& [ "$(uci -q get "$PKG.$ssec.dgroup" 2>/dev/null)" = "$dg" ] \
+			&& [ "$(uci -q get "$PKG.$ssec.dmac" 2>/dev/null)" = "$dm" ] \
+			&& [ "$(uci -q get "$PKG.$ssec.dip" 2>/dev/null)" = "$dip" ] \
+			&& [ "$(uci -q get "$PKG.$ssec.proto" 2>/dev/null)" = "$proto" ] \
+			&& [ "$(uci -q get "$PKG.$ssec.ports" 2>/dev/null)" = "$ports" ] \
+			&& [ "$(uci -q get "$PKG.$ssec.both" 2>/dev/null)" = "$both" ]; then
+			sid="$ssec"
+			break
+		fi
+	done
+	if [ -z "$sid" ]; then
+		n=1
+		while [ "$n" -le 400 ]; do
+			if [ "$(uci -q get "$PKG.r$n" 2>/dev/null)" != "rule" ]; then sid="r$n"; break; fi
+			n=$((n + 1))
+		done
+		[ -n "$sid" ] || fail "Too many access rules."
+	fi
+	uci set "$PKG.$sid=rule"
+	if [ -n "$sg" ]; then uci set "$PKG.$sid.sgroup=$sg"; else uci -q delete "$PKG.$sid.sgroup" 2>/dev/null; fi
+	if [ -n "$sm" ]; then uci set "$PKG.$sid.smac=$sm"; else uci -q delete "$PKG.$sid.smac" 2>/dev/null; fi
+	if [ -n "$dg" ]; then uci set "$PKG.$sid.dgroup=$dg"; else uci -q delete "$PKG.$sid.dgroup" 2>/dev/null; fi
+	if [ -n "$dm" ]; then uci set "$PKG.$sid.dmac=$dm"; else uci -q delete "$PKG.$sid.dmac" 2>/dev/null; fi
+	if [ -n "$dip" ]; then uci set "$PKG.$sid.dip=$dip"; else uci -q delete "$PKG.$sid.dip" 2>/dev/null; fi
+	uci set "$PKG.$sid.proto=$proto"
+	uci set "$PKG.$sid.ports=$ports"
+	uci set "$PKG.$sid.both=$both"
+	uci -q commit "$PKG" || fail "Could not save the access rule."
+	apply_all || fail "The rule was saved, but the firewall rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_lan "$LAN_CIDR" || true
+	fi
+	printf '{"ok":true,"id":"%s"}\n' "$(json_escape "$sid")"
+}
+
+cmd_rule_delete() {
+	local sid="${1:-}"
+	case "$sid" in r[0-9]*) ;; *) fail "That access rule does not exist." ;; esac
+	[ "$(uci -q get "$PKG.$sid" 2>/dev/null)" = "rule" ] || fail "That access rule does not exist."
+	uci -q delete "$PKG.$sid" || fail "Could not remove the rule."
+	uci -q commit "$PKG" || fail "Could not save the change."
+	apply_all || fail "The rule was removed, but the firewall rules did not apply. Check the router log."
+	if [ "$RULES_CHANGED" = "1" ]; then
+		ct_flush_lan "$LAN_CIDR" || true
+	fi
+	ok_json
+}
+
+case "${1:-status}" in
+	status) cmd_status ;;
+	apply) cmd_apply ;;
+	overlay-set) cmd_overlay_set "${2:-}" ;;
+	group-add) cmd_group_add "${2:-}" "${3:-}" "${4:-}" ;;
+	group-update) cmd_group_update "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
+	group-delete) cmd_group_delete "${2:-}" ;;
+	device-set) cmd_device_set "${2:-}" "${3:-}" ;;
+	device-kick) cmd_device_kick "${2:-}" ;;
+	grant-set) cmd_grant_set "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" ;;
+	grant-delete) cmd_grant_delete "${2:-}" "${3:-}" ;;
+	link-set) cmd_link_set "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" ;;
+	link-delete) cmd_link_delete "${2:-}" "${3:-}" ;;
+	rule-set) cmd_rule_set "${2:-}" "${3:-}" "${4:-}" "${5:-}" "${6:-}" "${7:-}" "${8:-}" ;;
+	rule-delete) cmd_rule_delete "${2:-}" ;;
+	scan) cmd_scan ;;
+	*) fail "Unknown command." ;;
+esac
