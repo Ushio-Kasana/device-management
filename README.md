@@ -100,16 +100,31 @@ For a hard boundary you need real VLANs on the access point.
 
 ## Install
 
-No GitHub installer yet. From a checkout of this repo, copy the files to the
-router (the router needs `luci-base`; `firewall4` and `nftables` are already
-part of OpenWrt):
+Run this in a terminal on your computer: Linux, macOS, or Windows
+(PowerShell or Command Prompt, with the built-in OpenSSH Client). Replace the
+address with your router's address.
 
 ```
-sh scripts/deploy.sh root@ROUTER_IP
+ssh root@192.168.1.1 "apk add uclient-fetch && uclient-fetch -q -O - https://raw.githubusercontent.com/Ushio-Kasana/device-management/main/install.sh | sh"
 ```
+
+The installer:
+
+1. Adds the packages the app needs: `luci-base` and `conntrack` (`firewall4`
+   and `nftables` are already part of OpenWrt).
+2. Downloads the app files from GitHub.
+3. Copies them to the router and keeps your existing settings
+   (`/etc/config/devmgmt`).
+4. Enables Device Management at boot and restarts `rpcd`.
+
+The router needs an internet connection for this. To update, run the same
+command again. Your groups and rules stay.
 
 Then open LuCI -> **Services -> Device Management**. Log out and in again if
 you were logged in, then hard-refresh the page (Cmd+Shift+R).
+
+From a checkout of this repo, `sh install.sh` on the router also works, or
+copy the files from your computer with `sh scripts/deploy.sh root@ROUTER_IP`.
 
 First run: move your own devices to **Admin** (or **Trusted**) and check that
 they get an address ending in `/32` after they reconnect to Wi-Fi. The
@@ -126,6 +141,7 @@ luci-app-devmgmt/root/   files that go to the router, same paths
   usr/libexec/devmgmt    backend (shell, returns JSON)
   etc/config/devmgmt     defaults (UCI)
   etc/init.d/devmgmt     re-applies at boot
+install.sh               installer that runs on the router
 scripts/deploy.sh        copy files from a checkout to the router
 PLAN.md                  design, API and limits
 docs/                    screenshots
